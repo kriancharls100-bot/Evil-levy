@@ -1,0 +1,97 @@
+name: Build Evil Levy
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "evil_levy_1_5_0_source.zip"
+      - ".github/workflows/build-evil-levy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Compile NeoForge mod
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source archive
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.12.1"
+
+      - name: Extract and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="$GITHUB_WORKSPACE/evil_levy_1_5_0_source.zip"
+          SOURCE_DIR="$RUNNER_TEMP/evil-levy-source"
+          test -f "$ARCHIVE" || { echo "::error::Source ZIP is missing."; exit 1; }
+          mkdir -p "$SOURCE_DIR"
+          unzip -q "$ARCHIVE" -d "$SOURCE_DIR"
+
+          echo "---- Extracted project files ----"
+          find "$SOURCE_DIR" -maxdepth 4 -type f | sort | head -n 200
+
+          WRAPPER="$(find "$SOURCE_DIR" -type f -name gradlew -print -quit || true)"
+          if [ -n "$WRAPPER" ]; then
+            PROJECT_DIR="$(dirname "$WRAPPER")"
+            chmod +x "$WRAPPER"
+            echo "Using Gradle wrapper in: $PROJECT_DIR"
+            cd "$PROJECT_DIR"
+            ./gradlew --no-daemon clean build
+          else
+            BUILD_FILE="$(find "$SOURCE_DIR" -type f \( -name build.gradle -o -name build.gradle.kts \) -print -quit || true)"
+            if [ -z "$BUILD_FILE" ]; then
+              echo "::error::No Gradle wrapper or build.gradle/build.gradle.kts was found in the uploaded ZIP."
+              exit 1
+            fi
+            PROJECT_DIR="$(dirname "$BUILD_FILE")"
+            echo "Using installed Gradle in: $PROJECT_DIR"
+            cd "$PROJECT_DIR"
+            gradle --no-daemon clean build
+          fi
+
+          echo "---- Candidate mod JARs ----"
+          mapfile -t JARS < <(find "$SOURCE_DIR" -type f -path '*/build/libs/*.jar' \
+            ! -name '*-sources.jar' ! -name '*-javadoc.jar' ! -name '*-dev.jar' \
+            ! -name '*-slim.jar' -printf '%s\t%p\n' | sort -nr)
+          if [ "${#JARS[@]}" -eq 0 ]; then
+            echo "::error::Gradle finished but no distributable JAR was found under build/libs."
+            exit 1
+          fi
+          JAR_PATH="${JARS[0]#*$'\t'}"
+          mkdir -p "$RUNNER_TEMP/evil-levy-output"
+          cp "$JAR_PATH" "$RUNNER_TEMP/evil-levy-output/evil-levy.jar"
+          echo "Selected JAR: $JAR_PATH"
+          ls -lh "$RUNNER_TEMP/evil-levy-output/evil-levy.jar"
+
+      - name: Upload JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: evil-levy-jar
+          path: ${{ runner.temp }}/evil-levy-output/evil-levy.jar
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish direct JAR download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="evil-levy-build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" "$RUNNER_TEMP/evil-levy-output/evil-levy.jar" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Evil Levy build ${GITHUB_RUN_NUMBER}" \
+            --notes "Automated Gradle build of the uploaded Evil Levy source archive." \
+            --prerelease
